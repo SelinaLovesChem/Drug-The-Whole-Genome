@@ -51,7 +51,6 @@ def re_new(y_true, y_score, ratio):
                 break
     return (tp*n)/(p*fp)
 
-
 def calc_re(y_true, y_score, ratio_list):
     fpr, tpr, thresholds = roc_curve(y_true, y_score, pos_label=1)
     #print(fpr, tpr)
@@ -114,6 +113,32 @@ def cal_metrics(y_true, y_score, alpha):
     re_list = calc_re(y_true, y_score, [0.005, 0.01, 0.02, 0.05])
     return auc, bedroc, ef, re_list
 
+# Enable Multi-Conformer: Ligand Data Loading
+class MultiConformerMolDataset(torch.utils.data.Dataset):
+    def __init__(self, dataset, atoms_key="atoms", coords_key="coordinates", smi_key="smi"):
+        self.items = []
+        for record in dataset:
+            atoms = record[atoms_key]
+            smi = record.get(smi_key, "")
+            ligand_id = record.get("IDs", "")
+            subset = record.get("subset", "")
+            conformers = record[coords_key]
+
+            for conf_idx, coords in enumerate(conformers):
+                self.items.append({
+                    atoms_key: atoms,
+                    coords_key: coords,
+                    "smi": f"{smi}__conf{conf_idx}",
+                    "IDs": ligand_id,
+                    "subset": subset,
+                    "conf_idx": conf_idx  # optional, in case you want to debug or group
+                })
+
+    def __getitem__(self, idx):
+        return self.items[idx]
+
+    def __len__(self):
+        return len(self.items)
 
 
 @register_task("drugclip")
@@ -337,12 +362,83 @@ class DrugCLIP(UnicoreTask):
             self.datasets[split] = nest_dataset
 
 
-    
-
-    def load_mols_dataset(self, data_path,atoms,coords, **kwargs):
- 
+    def load_mols_dataset_multiconf(self, data_path, atoms, coords, **kwargs):
+        logger.warning(f"[load_mols_dataset] Loading LMDB from: {data_path}")
+        
         dataset = LMDBDataset(data_path)
-        label_dataset = KeyDataset(dataset, "label")
+
+        # Check if 'label' exists in the LMDB records
+        has_label = "label" in dataset[0]
+        logger.warning(f"[load_mols_dataset multi conformer] Dataset contains 'label': {has_label}")
+
+        if has_label:
+            label_dataset = KeyDataset(dataset, "label")
+        
+    
+        multi_conf_dataset = MultiConformerMolDataset(dataset, atoms_key=atoms, coords_key=coords, smi_key="smi")
+        dataset = AffinityMolDataset(
+            multi_conf_dataset,
+            self.args.seed,
+            atoms,
+            coords,
+            False,
+        )
+
+        smi_dataset = KeyDataset(dataset, "smi")
+
+        def PrependAndAppend(dataset, pre_token, app_token):
+            dataset = PrependTokenDataset(dataset, pre_token)
+            return AppendTokenDataset(dataset, app_token)
+
+        dataset = RemoveHydrogenDataset(dataset, "atoms", "coordinates", True, True)
+        apo_dataset = NormalizeDataset(dataset, "coordinates")
+
+        src_dataset = KeyDataset(apo_dataset, "atoms")
+        len_dataset = LengthDataset(src_dataset)
+
+        src_dataset = TokenizeDataset(
+            src_dataset, self.dictionary, max_seq_len=self.args.max_seq_len
+        )
+        coord_dataset = KeyDataset(apo_dataset, "coordinates")
+
+        src_dataset = PrependAndAppend(src_dataset, self.dictionary.bos(), self.dictionary.eos())
+        edge_type = EdgeTypeDataset(src_dataset, len(self.dictionary))
+
+        coord_dataset = FromNumpyDataset(coord_dataset)
+        distance_dataset = DistanceDataset(coord_dataset)
+
+        coord_dataset = PrependAndAppend(coord_dataset, 0.0, 0.0)
+        distance_dataset = PrependAndAppend2DDataset(distance_dataset, 0.0)
+
+        output_dict = {
+            "net_input": {
+                "mol_src_tokens": RightPadDataset(src_dataset, pad_idx=self.dictionary.pad()),
+                "mol_src_distance": RightPadDataset2D(distance_dataset, pad_idx=0),
+                "mol_src_edge_type": RightPadDataset2D(edge_type, pad_idx=0),
+            },
+            "smi_name": RawArrayDataset(smi_dataset),
+            "mol_len": RawArrayDataset(len_dataset),
+        }
+
+        if has_label:
+            output_dict["target"] = RawArrayDataset(label_dataset)
+
+        logger.warning(f"[load_mols_dataset multi conformer] Final dataset keys: {list(output_dict.keys())}")
+
+        return NestedDictionaryDataset(output_dict)
+
+    def load_mols_dataset(self, data_path, atoms, coords, **kwargs):
+        logger.warning(f"[load_mols_dataset single conformer] Loading LMDB from: {data_path}")
+        
+        dataset = LMDBDataset(data_path)
+
+        # Check if 'label' exists in the LMDB records
+        has_label = "label" in dataset[0]
+        logger.warning(f"[load_mols_dataset] Dataset contains 'label': {has_label}")
+
+        if has_label:
+            label_dataset = KeyDataset(dataset, "label")
+        
         dataset = AffinityMolDataset(
             dataset,
             self.args.seed,
@@ -350,59 +446,52 @@ class DrugCLIP(UnicoreTask):
             coords,
             False,
         )
-        
+
         smi_dataset = KeyDataset(dataset, "smi")
 
         def PrependAndAppend(dataset, pre_token, app_token):
             dataset = PrependTokenDataset(dataset, pre_token)
             return AppendTokenDataset(dataset, app_token)
 
-
-
         dataset = RemoveHydrogenDataset(dataset, "atoms", "coordinates", True, True)
-
-
         apo_dataset = NormalizeDataset(dataset, "coordinates")
 
         src_dataset = KeyDataset(apo_dataset, "atoms")
         len_dataset = LengthDataset(src_dataset)
+
         src_dataset = TokenizeDataset(
             src_dataset, self.dictionary, max_seq_len=self.args.max_seq_len
         )
         coord_dataset = KeyDataset(apo_dataset, "coordinates")
-        src_dataset = PrependAndAppend(
-            src_dataset, self.dictionary.bos(), self.dictionary.eos()
-        )
+
+        src_dataset = PrependAndAppend(src_dataset, self.dictionary.bos(), self.dictionary.eos())
         edge_type = EdgeTypeDataset(src_dataset, len(self.dictionary))
+
         coord_dataset = FromNumpyDataset(coord_dataset)
         distance_dataset = DistanceDataset(coord_dataset)
+
         coord_dataset = PrependAndAppend(coord_dataset, 0.0, 0.0)
         distance_dataset = PrependAndAppend2DDataset(distance_dataset, 0.0)
 
-
-        nest_dataset = NestedDictionaryDataset(
-            {
-                "net_input": {
-                    "mol_src_tokens": RightPadDataset(
-                        src_dataset,
-                        pad_idx=self.dictionary.pad(),
-                    ),
-                    "mol_src_distance": RightPadDataset2D(
-                        distance_dataset,
-                        pad_idx=0,
-                    ),
-                    "mol_src_edge_type": RightPadDataset2D(
-                        edge_type,
-                        pad_idx=0,
-                    ),
-                },
-                "smi_name": RawArrayDataset(smi_dataset),
-                "target":  RawArrayDataset(label_dataset),
-                "mol_len": RawArrayDataset(len_dataset),
+        output_dict = {
+            "net_input": {
+                "mol_src_tokens": RightPadDataset(src_dataset, pad_idx=self.dictionary.pad()),
+                "mol_src_distance": RightPadDataset2D(distance_dataset, pad_idx=0),
+                "mol_src_edge_type": RightPadDataset2D(edge_type, pad_idx=0),
             },
-        )
-        return nest_dataset
+            "smi_name": RawArrayDataset(smi_dataset),
+            "mol_len": RawArrayDataset(len_dataset),
+        }
+
+        if has_label:
+            output_dict["target"] = RawArrayDataset(label_dataset)
+
+        logger.warning(f"[load_mols_dataset single conformer] Final dataset keys: {list(output_dict.keys())}")
+
+        return NestedDictionaryDataset(output_dict)
     
+
+
 
     def load_mols_dataset_new(self, data_path,atoms,coords, **kwargs):
         #atom_key = 'atoms'
@@ -923,7 +1012,6 @@ class DrugCLIP(UnicoreTask):
 
         return auc, bedroc, ef_list, re_list
 
-
     def test_pcba_target(self, name, model, **kwargs):
         """Encode a dataset with the molecule encoder."""
 
@@ -1009,9 +1097,6 @@ class DrugCLIP(UnicoreTask):
         auc, bedroc, ef_list, re_list = cal_metrics(labels, res_single, 80.5)
 
         return auc, bedroc, ef_list, re_list
-    
-    
-    
 
     def test_pcba(self, model, use_folds=True, **kwargs):
 
@@ -1289,9 +1374,6 @@ class DrugCLIP(UnicoreTask):
         print("ef", ef_list)
 
         return auc, bedroc, ef_list, re_list, res_single, labels
-    
-
-    
 
     def test_dude(self, model, use_folds=True, **kwargs):
 
@@ -1367,9 +1449,54 @@ class DrugCLIP(UnicoreTask):
         
         return
     
+    def encode_pockets_once(self, model, pocket_lmdb_path, cache_path, **kwargs):
+        if os.path.exists(cache_path):
+            with open(cache_path, "rb") as f:
+                pocket_reps, pocket_names = pickle.load(f)
+            return pocket_reps, pocket_names
     
+        # Load pocket dataset from LMDB
+        pocket_dataset = self.load_retrieval_pockets_dataset(pocket_lmdb_path)
+        pocket_reps, pocket_names = [], []
     
+        bsz = 32
+        pocket_data = torch.utils.data.DataLoader(
+            pocket_dataset, batch_size=bsz, collate_fn=pocket_dataset.collater
+        )
     
+        for _, sample in enumerate(tqdm(pocket_data, desc="Encoding pockets")):
+            sample = unicore.utils.move_to_cuda(sample)
+            
+            dist = sample["net_input"]["pocket_src_distance"]
+            et = sample["net_input"]["pocket_src_edge_type"]
+            st = sample["net_input"]["pocket_src_tokens"]
+    
+            pocket_padding_mask = st.eq(model.pocket_model.padding_idx)
+            pocket_x = model.pocket_model.embed_tokens(st)
+            n_node = dist.size(-1)
+    
+            gbf_feature = model.pocket_model.gbf(dist, et)
+            gbf_result = model.pocket_model.gbf_proj(gbf_feature)
+            graph_attn_bias = gbf_result.permute(0, 3, 1, 2).contiguous().view(-1, n_node, n_node)
+    
+            pocket_outputs = model.pocket_model.encoder(
+                pocket_x, padding_mask=pocket_padding_mask, attn_mask=graph_attn_bias
+            )
+            pocket_encoder_rep = pocket_outputs[0][:, 0, :]
+            pocket_emb = model.pocket_project(pocket_encoder_rep)
+            pocket_emb = pocket_emb / pocket_emb.norm(dim=-1, keepdim=True)
+    
+            pocket_emb = pocket_emb.detach().cpu().numpy()
+            pocket_reps.append(pocket_emb)
+            pocket_names.extend(sample["pocket_name"])
+    
+        pocket_reps = np.concatenate(pocket_reps, axis=0)
+
+        with open(cache_path, "wb") as f:
+            pickle.dump([pocket_reps, pocket_names], f)
+    
+        return pocket_reps, pocket_names
+
     
     def encode_mols_once(self, model, data_path, cache_path, atoms, coords, **kwargs):
         
@@ -1701,78 +1828,116 @@ class DrugCLIP(UnicoreTask):
 
 
 
-    def retrieval_multi_folds(self, model, pocket_path, save_path, mol_data_path, fold_version, use_cache=True, use_cuda=True, **kwargs):
-        
+    def retrieval_multi_folds(self, model, pocket_path, save_path, mol_data_path, fold_version, use_cache=True, use_cuda=True, custom_cache_dir=None, topk_percent=2.0,  **kwargs):
+       
+        logger.warning(" Entered retrieval_multi_folds")
+        logger.warning(f" Raw use_cache input: {use_cache} (type: {type(use_cache)})")
+        use_cache = str(use_cache).lower() == "true"
+        logger.warning(f" Interpreted use_cache as: {use_cache}")
+        logger.warning(f" Using mol_data_path: {mol_data_path}")
 
-        if fold_version=="6_folds":
-            # 6 folds
+        # Select checkpoint paths and set cache paths
+        if fold_version == "6_folds":
             ckpts = [f"./data/model_weights/6_folds/fold_{i}.pt" for i in range(6)]
+            if custom_cache_dir is None:
+                caches = [f"./data/encoded_mol_embs/6_folds/fold{i}.pkl" for i in range(6)]
+            else:
+                caches = [os.path.join(custom_cache_dir, f"fold{i}.pkl") for i in range(6)]
+            # ✅ Add this logging block
+            logger.warning(f"✅ Final mol cache directory used:")
+            for i, c in enumerate(caches):
+                logger.warning(f" Fold {i} → mol cache: {c}")
 
-            caches = [f"./data/encoded_mol_embs/6_folds/fold{i}.pkl" for i in range(6)]
-        
-        elif fold_version=="8_folds":
-
+        elif fold_version == "8_folds":
             ckpts = [f"./data/model_weights/8_folds/fold_{i}.pt" for i in range(8)]
+            if custom_cache_dir is None:
+                caches = [f"./data/encoded_mol_embs/8_folds/fold{i}.pkl" for i in range(8)]
+            else:
+                caches = [os.path.join(custom_cache_dir, f"fold{i}.pkl") for i in range(8)]
 
-            caches = [f"./data/encoded_mol_embs/8_folds/fold{i}.pkl" for i in range(8)]
-        elif fold_version=="6_folds_filtered":
+        elif fold_version == "6_folds_filtered":
             ckpts = [f"./data/model_weights/6_folds/fold_{i}.pt" for i in range(6)]
+            if custom_cache_dir is None:
+                caches = [f"./data/encoded_mol_embs/6_folds_filtered/fold{i}.pkl" for i in range(6)]
+            else:
+                caches = [os.path.join(custom_cache_dir, f"fold{i}.pkl") for i in range(6)]
 
-            caches = [f"./data/encoded_mol_embs/6_folds_filtered/fold{i}.pkl" for i in range(6)]
+        else:
+            raise ValueError(f"Unsupported fold_version: {fold_version}")
 
 
-        res_list = []
+        # Override cache paths only if use_cache=False
+        if not use_cache:
+            custom_cache_dir = os.environ.get("CUSTOM_CACHE_DIR", None)
+            logger.warning(f" CUSTOM_CACHE_DIR = {custom_cache_dir}")
+            if custom_cache_dir:
+                os.makedirs(custom_cache_dir, exist_ok=True)
+                caches = [os.path.join(custom_cache_dir, f"fold{i}.pkl") for i in range(len(ckpts))]
+                logger.warning(f" use_cache=False → overriding cache path to: {caches}")
 
         pocket_data_path = pocket_path
-
+        res_list = []
 
         for fold, ckpt in enumerate(ckpts):
+            logger.warning(f" Fold {fold} → checkpoint: {ckpt}")
+            logger.warning(f" Corresponding mol cache: {caches[fold]}")
             state = checkpoint_utils.load_checkpoint_to_cpu(ckpt)
             model.load_state_dict(state["model"], strict=False)
 
-            # generate mol data
-
-            mol_cache_path=caches[fold]
+            mol_cache_path = caches[fold]
             if use_cache:
+                logger.warning(f" use_cache=True: loading ligands from cache {mol_cache_path}")
                 with open(mol_cache_path, "rb") as f:
                     mol_reps, mol_names = pickle.load(f)
-            else:            
-
-                
+                logger.warning(f" Loaded {len(mol_names)} ligands from cache")
+            else:
+                logger.warning(f" use_cache=False: encoding ligands from {mol_data_path}")
                 mol_dataset = self.load_mols_dataset(mol_data_path, "atoms", "coordinates")
                 num_data = len(mol_dataset)
-                bsz=64
+                logger.warning(f" Number of ligands to encode: {num_data}")
+
+                bsz = 64
                 mol_reps = []
                 mol_names = []
-                labels = []
-                mol_ids_subsets = []
-                mol_data = torch.utils.data.DataLoader(mol_dataset, batch_size=bsz, collate_fn=mol_dataset.collater)
-                for _, sample in enumerate(tqdm(mol_data)):
+
+                mol_data_loader = torch.utils.data.DataLoader(
+                    mol_dataset, batch_size=bsz, collate_fn=mol_dataset.collater
+                )
+
+                for _, sample in enumerate(tqdm(mol_data_loader)):
                     if use_cuda:
                         sample = unicore.utils.move_to_cuda(sample)
+
                     dist = sample["net_input"]["mol_src_distance"]
                     et = sample["net_input"]["mol_src_edge_type"]
                     st = sample["net_input"]["mol_src_tokens"]
                     mol_padding_mask = st.eq(model.mol_model.padding_idx)
                     mol_x = model.mol_model.embed_tokens(st)
                     n_node = dist.size(-1)
+
                     gbf_feature = model.mol_model.gbf(dist, et)
                     gbf_result = model.mol_model.gbf_proj(gbf_feature)
-                    graph_attn_bias = gbf_result
-                    graph_attn_bias = graph_attn_bias.permute(0, 3, 1, 2).contiguous()
-                    graph_attn_bias = graph_attn_bias.view(-1, n_node, n_node)
+                    graph_attn_bias = gbf_result.permute(0, 3, 1, 2).contiguous().view(-1, n_node, n_node)
+
                     mol_outputs = model.mol_model.encoder(
                         mol_x, padding_mask=mol_padding_mask, attn_mask=graph_attn_bias
                     )
-                    mol_encoder_rep = mol_outputs[0][:,0,:]
+                    mol_encoder_rep = mol_outputs[0][:, 0, :]
                     mol_emb = model.mol_project(mol_encoder_rep)
                     mol_emb = mol_emb / mol_emb.norm(dim=-1, keepdim=True)
                     mol_emb = mol_emb.detach().cpu().numpy()
+
                     mol_reps.append(mol_emb)
                     mol_names.extend(sample["smi_name"])
+
                 mol_reps = np.concatenate(mol_reps, axis=0)
+
+                logger.warning(f" Writing ligand cache to: {mol_cache_path}")
                 with open(mol_cache_path, "wb") as f:
-                    pickle.dump([mol_reps, mol_ids_subsets], f)
+                    pickle.dump([mol_reps, mol_names], f)
+                logger.warning(f" Saved cache with {len(mol_names)} ligands")
+
+
 
             
 
@@ -1813,45 +1978,270 @@ class DrugCLIP(UnicoreTask):
             res_list.append(pocket_reps @ mol_reps.T)
 
 
-
-        res_new = np.array(res_list)
-
+        res_new = np.array(res_list)  # (folds, pockets, ligands)
         print(res_new.shape)
-        res_new = np.mean(res_new, axis=0)
+        res_new = np.mean(res_new, axis=0)  # (pockets, ligands)
 
         if fold_version.startswith("6_folds"):
             medians = np.median(res_new, axis=1, keepdims=True)
-            # get mad for each row
             mads = np.median(np.abs(res_new - medians), axis=1, keepdims=True)
-            # get z score
             res_new = 0.6745 * (res_new - medians) / (mads + 1e-6)
 
-        res_max = np.max(res_new, axis=0)
         ret_names = mol_names
 
-        lis = []
-        for i, score in enumerate(res_max):
-            lis.append((score, ret_names[i]))
-        lis.sort(key=lambda x:x[0], reverse=True)
+        # Extract target name from pocket_path
+        target_name = os.path.basename(os.path.dirname(pocket_data_path))
 
-        # get top 1%
-
-        lis = lis[:int(len(lis) * 0.02)]
-
-        
-        res_path = save_path
-        with open(res_path, "w") as f:
+        # ========= SAVE: max-pooled results =========
+        res_max = np.max(res_new, axis=0)  # (ligands,)
+        maxpool_output_path = os.path.join(os.path.dirname(save_path), f"retrieval-{target_name}-maxpool.txt")
+        lis = [(score, ret_names[i]) for i, score in enumerate(res_max)]
+        lis.sort(key=lambda x: x[0], reverse=True)
+        topk_fraction = topk_percent / 100.0
+        lis = lis[:int(len(lis) * topk_fraction)]
+        with open(maxpool_output_path, "w") as f:
             for score, name in lis:
                 f.write(f"{name},{score}\n")
 
+        # ========= SAVE: all pocket results =========
+        allpockets_output_path = os.path.join(os.path.dirname(save_path), f"retrieval-{target_name}-allpockets.txt")
+        with open(allpockets_output_path, "w") as f:
+            for pocket_idx in range(res_new.shape[0]):
+                pocket_scores = res_new[pocket_idx]
+                lis = [(score, ret_names[i]) for i, score in enumerate(pocket_scores)]
+                lis.sort(key=lambda x: x[0], reverse=True)
+                topk_fraction = topk_percent / 100.0
+                lis = lis[:int(len(lis) * topk_fraction)]
+                for score, name in lis:
+                    f.write(f"{name},pocket_{pocket_idx},{score}\n")
+
         return
+
+    def drugclip_retrieval_scoring(self, model, pocket_path, mol_data_path, fold_version, use_cache=True, use_cuda=True, custom_cache_dir=None, multi_conf=False):
+        """
+        Performs DrugClip retrieval scoring only (no result saving).
+        Returns:
+            - res_mean: score matrix (num_pockets, num_ligands)
+            - mol_names: list of ligand SMILES (or conformer-tagged SMILES)
+        """
+        use_cache = str(use_cache).lower() == "true"
+        logger.warning(f"[drugclip_retrieval_scoring] use_cache = {use_cache}")
+        logger.warning(f"[drugclip_retrieval_scoring] mol_data_path = {mol_data_path}")
+
+        # === [1] Resolve folds and checkpoint paths ===
+        if fold_version == "6_folds":
+            ckpts = [f"./data/model_weights/6_folds/fold_{i}.pt" for i in range(6)]
+            caches = [os.path.join(custom_cache_dir, f"fold{i}.pkl") for i in range(6)] if custom_cache_dir else \
+                    [f"./data/encoded_mol_embs/6_folds/fold{i}.pkl" for i in range(6)]
+
+        elif fold_version == "8_folds":
+            ckpts = [f"./data/model_weights/8_folds/fold_{i}.pt" for i in range(8)]
+            caches = [os.path.join(custom_cache_dir, f"fold{i}.pkl") for i in range(8)] if custom_cache_dir else \
+                    [f"./data/encoded_mol_embs/8_folds/fold{i}.pkl" for i in range(8)]
+
+        elif fold_version == "6_folds_filtered":
+            ckpts = [f"./data/model_weights/6_folds/fold_{i}.pt" for i in range(6)]
+            caches = [os.path.join(custom_cache_dir, f"fold{i}.pkl") for i in range(6)] if custom_cache_dir else \
+                    [f"./data/encoded_mol_embs/6_folds_filtered/fold{i}.pkl" for i in range(6)]
+
+        else:
+            raise ValueError(f"Unsupported fold_version: {fold_version}")
+
+        res_list = []
+
+        for fold, ckpt in enumerate(ckpts):
+            logger.warning(f" Fold {fold} → checkpoint: {ckpt}")
+            logger.warning(f" Corresponding mol cache: {caches[fold]}")
+            state = checkpoint_utils.load_checkpoint_to_cpu(ckpt)
+            model.load_state_dict(state["model"], strict=False)
+
+            # === [2] Ligand Embeddings ===
+            mol_cache_path = caches[fold]
+            if use_cache and os.path.exists(mol_cache_path):
+                logger.warning(f" use_cache=True: loading ligands from cache {mol_cache_path}")
+                with open(mol_cache_path, "rb") as f:
+                    mol_reps, mol_names = pickle.load(f)
+            else:
+                # handle multi-conformer in data loading
+                if multi_conf:
+                    mol_dataset = self.load_mols_dataset_multiconf(mol_data_path, "atoms", "coordinates")
+                else:
+                    mol_dataset = self.load_mols_dataset(mol_data_path, "atoms", "coordinates")
+
+                mol_loader = torch.utils.data.DataLoader(
+                    mol_dataset, batch_size=64, collate_fn=mol_dataset.collater
+                )
+                mol_reps, mol_names = [], []
+                for sample in mol_loader:
+                    if use_cuda:
+                        sample = unicore.utils.move_to_cuda(sample)
+
+                    dist = sample["net_input"]["mol_src_distance"]
+                    et = sample["net_input"]["mol_src_edge_type"]
+                    st = sample["net_input"]["mol_src_tokens"]
+                    mol_padding_mask = st.eq(model.mol_model.padding_idx)
+                    mol_x = model.mol_model.embed_tokens(st)
+                    n_node = dist.size(-1)
+
+                    gbf_feature = model.mol_model.gbf(dist, et)
+                    gbf_result = model.mol_model.gbf_proj(gbf_feature)
+                    graph_attn_bias = gbf_result.permute(0, 3, 1, 2).contiguous().view(-1, n_node, n_node)
+
+                    mol_outputs = model.mol_model.encoder(
+                        mol_x, padding_mask=mol_padding_mask, attn_mask=graph_attn_bias
+                    )
+                    mol_encoder_rep = mol_outputs[0][:, 0, :]
+                    mol_emb = model.mol_project(mol_encoder_rep)
+                    mol_emb = mol_emb / mol_emb.norm(dim=-1, keepdim=True)
+                    mol_emb = mol_emb.detach().cpu().numpy()
+
+                    mol_reps.append(mol_emb)
+                    mol_names.extend(sample["smi_name"])
+
+                mol_reps = np.concatenate(mol_reps, axis=0)
+                with open(mol_cache_path, "wb") as f:
+                    pickle.dump([mol_reps, mol_names], f)
+
+            # === [3] Pocket Embeddings ===
+            pocket_dataset = self.load_pockets_dataset(pocket_path)
+            pocket_loader = torch.utils.data.DataLoader(
+                pocket_dataset, batch_size=16, collate_fn=pocket_dataset.collater
+            )
+            pocket_reps = []
+            for sample in pocket_loader:
+                if use_cuda:
+                    sample = unicore.utils.move_to_cuda(sample)
+
+                dist = sample["net_input"]["pocket_src_distance"]
+                et = sample["net_input"]["pocket_src_edge_type"]
+                st = sample["net_input"]["pocket_src_tokens"]
+                pocket_padding_mask = st.eq(model.pocket_model.padding_idx)
+                pocket_x = model.pocket_model.embed_tokens(st)
+                n_node = dist.size(-1)
+
+                gbf_feature = model.pocket_model.gbf(dist, et)
+                gbf_result = model.pocket_model.gbf_proj(gbf_feature)
+                graph_attn_bias = gbf_result.permute(0, 3, 1, 2).contiguous().view(-1, n_node, n_node)
+
+                pocket_outputs = model.pocket_model.encoder(
+                    pocket_x, padding_mask=pocket_padding_mask, attn_mask=graph_attn_bias
+                )
+                pocket_encoder_rep = pocket_outputs[0][:, 0, :]
+                pocket_emb = model.pocket_project(pocket_encoder_rep)
+                pocket_emb = pocket_emb / pocket_emb.norm(dim=-1, keepdim=True)
+                pocket_emb = pocket_emb.detach().cpu().numpy()
+                pocket_reps.append(pocket_emb)
+
+            pocket_reps = np.concatenate(pocket_reps, axis=0)
+            mol_reps = np.array(mol_reps, dtype=np.float32)
+            pocket_reps = pocket_reps.astype(np.float32)
+
+            # === [4] Dot Product Scoring ===
+            res = pocket_reps @ mol_reps.T
+            res_list.append(res.astype(np.float32))
+
+        # === [5] Fold-Mean and Z-score Normalization ===
+        res_mean = np.mean(np.stack(res_list), axis=0)
+        if fold_version.startswith("6_folds"):
+            med = np.median(res_mean, axis=1, keepdims=True)
+            mad = np.median(np.abs(res_mean - med), axis=1, keepdims=True)
+            res_mean = 0.6745 * (res_mean - med) / (mad + 1e-6)
+
+        return res_mean, mol_names
+
+    def save_singleconformer_results(self, res_new, mol_names, pocket_data_path, save_path, topk_percent):
+
+        # === Get ligand names
+        ret_names = mol_names
         
-
+        # === Extract target name (e.g., from pocket path directory)
+        target_name = os.path.basename(os.path.dirname(pocket_data_path))
         
-         
+        # === 1. Maxpool over pockets (1 score per ligand)
+        res_max = np.max(res_new, axis=0)  # shape: (num_ligands,)
+        topk_fraction = topk_percent / 100.0
+        lis = [(score, ret_names[i]) for i, score in enumerate(res_max)]
+        lis.sort(key=lambda x: x[0], reverse=True)
+        lis = lis[:int(len(lis) * topk_fraction)]
+        
+        # === Save to file
+        with open(os.path.join(os.path.dirname(save_path), f"retrieval-{target_name}-maxpool.txt"), "w") as f:
+            for score, name in lis:
+                f.write(f"{name},{score:.6f}\n")
+        
+        # === 2. All pocket scores (1 score per ligand-pocket pair)
+        with open(os.path.join(os.path.dirname(save_path), f"retrieval-{target_name}-allpockets.txt"), "w") as f:
+            for pocket_idx in range(res_new.shape[0]):
+                pocket_scores = res_new[pocket_idx]
+                lis = [(score, ret_names[i]) for i, score in enumerate(pocket_scores)]
+                lis.sort(key=lambda x: x[0], reverse=True)
+                lis = lis[:int(len(lis) * topk_fraction)]
+                for score, name in lis:
+                    f.write(f"{name},pocket_{pocket_idx},{score:.6f}\n")
+        return
 
+    def save_multiconformer_results(self, res_new, mol_names, pocket_data_path, save_path, topk_percent):
+        """
+        Save multi-conformer + multi-pocket retrieval scores with the naming pattern:
+        retrieval-{target_name}-[mode].txt
+        """
+        from collections import defaultdict
 
-    
+        # === Extract ligand base names by removing conformer suffix
+        base_ligand_names = [name.split("__conf")[0] for name in mol_names]
+
+        # === Group conformer indices by ligand name
+        ligand_to_confs = defaultdict(list)
+        for idx, base_name in enumerate(base_ligand_names):
+            ligand_to_confs[base_name].append(idx)
+
+        target_name = os.path.basename(os.path.dirname(pocket_data_path))
+        topk_fraction = topk_percent / 100.0
+
+        out_dir = os.path.dirname(save_path)
+
+        # === 1. Maxpool over conformers, then over pockets
+        ligand_scores_maxpool = {}
+        for ligand, conf_idxs in ligand_to_confs.items():
+            scores = res_new[:, conf_idxs]  # shape: (num_pockets, num_confs)
+            max_score = np.max(scores)
+            ligand_scores_maxpool[ligand] = max_score
+
+        lis = sorted(ligand_scores_maxpool.items(), key=lambda x: x[1], reverse=True)
+        lis = lis[:int(len(lis) * topk_fraction)]
+
+        with open(os.path.join(out_dir, f"retrieval-{target_name}-maxpool.txt"), "w") as f:
+            for name, score in lis:
+                f.write(f"{name},{score:.6f}\n")
+
+        # === 2. Maxpool over conformers, all pockets
+        with open(os.path.join(out_dir, f"retrieval-{target_name}-allpockets.txt"), "w") as f:
+            for pocket_idx in range(res_new.shape[0]):
+                pocket_scores = res_new[pocket_idx]
+                ligand_max_scores = {
+                    ligand: np.max([pocket_scores[i] for i in conf_idxs])
+                    for ligand, conf_idxs in ligand_to_confs.items()
+                }
+                lis = sorted(ligand_max_scores.items(), key=lambda x: x[1], reverse=True)
+                lis = lis[:int(len(lis) * topk_fraction)]
+                for name, score in lis:
+                    f.write(f"{name},pocket_{pocket_idx},{score:.6f}\n")
+
+        # === 3. All conformers, maxpool over pockets
+        with open(os.path.join(out_dir, f"retrieval-{target_name}-allconf_maxpool.txt"), "w") as f:
+            for idx, name in enumerate(mol_names):
+                max_score = np.max(res_new[:, idx])
+                f.write(f"{name},{max_score:.6f}\n")
+
+        # === 4. All conformers, all pockets
+        with open(os.path.join(out_dir, f"retrieval-{target_name}-allconf_allpockets.txt"), "w") as f:
+            for pocket_idx in range(res_new.shape[0]):
+                for idx, name in enumerate(mol_names):
+                    score = res_new[pocket_idx, idx]
+                    f.write(f"{name},pocket_{pocket_idx},{score:.6f}\n")
+
+        return
+
 
     
 
